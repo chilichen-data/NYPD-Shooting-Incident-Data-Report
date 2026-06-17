@@ -1,0 +1,343 @@
+---
+title: "NYPD Shooting Incident Data Report"
+output: html_document
+date: "2026-06-06"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, 
+  warning = FALSE, 
+  message = FALSE,
+  eval = TRUE,
+  fig.width = 10,
+  fig.height = 6,
+  fig.align = 'center'
+)
+
+library(tidyverse)
+library(lubridate)
+library(broom)
+library(scales)
+```
+# Introduction
+This report analyzes NYPD shooting incident data from 2006 to 2024. The goal is to examine when and where shootings occurred, identify patterns in the data, assess data quality issues, and explore factors that may be associated with fatal shootings.
+
+The first step was to download the dataset and review its structure, including the number of records, the available fields, and the format of the data.
+
+```{r}
+# Load historical NYPD shooting incident dataset
+raw_data <- read_csv("https://data.cityofnewyork.us/api/views/833y-fsy8/rows.csv?accessType=DOWNLOAD")
+
+# Review initial dimensions and data types
+glimpse(raw_data)
+```
+
+The dataset contains 29,744 records and 21 variables. Some fields required cleaning and reformatting before analysis.
+
+# Data Quality Assessment
+Before conducting the analysis, the data was reviewed for missing values, inconsistent entries, and other quality issues.
+
+```{r}
+# Frequency table for Victim Age Group
+table(raw_data$VIC_AGE_GROUP, useNA = "always")
+
+# Frequency table for Perpetrator Age Group
+table(raw_data$PERP_AGE_GROUP, useNA = "always")
+
+# Frequency table for Victim Race
+table(raw_data$VIC_RACE, useNA = "always")
+
+# Frequency table for Perpetrator Race
+table(raw_data$PERP_RACE, useNA = "always")
+
+# Checking missingness in spatial coordinate pairs
+colSums(is.na(raw_data[, c("Latitude", "Longitude")]))
+```
+
+# Key Findings
+A review of the frequency and missingness outputs has the following data quality observations:
+
+## Invalid Age Values: 
+A small number of records contained invalid age values, such as 1022, 1020, 1028, and 940. These entries are clearly data entry errors and were removed during data cleaning.
+
+## Missing Suspect Information: 
+A large portion of records (>30%) are missing suspect age and race information. Removing these records would significantly reduce the dataset and could bias the results. Instead, missing values were grouped into an "UNKNOWN" category so the incidents could still be included in the analysis.
+
+## Missing Location Data: 
+Some incidents were missing latitude and longitude coordinates. Because location data is required for mapping and geographic analysis, these records were excluded from spatial analyses.
+
+# Data Transformation
+The data was cleaned and prepared for analysis by:
+
+* Converting dates and times into usable formats
+* Grouping incidents into time-of-day categories
+* Standardizing demographic variables
+* Removing invalid records
+* Excluding records without location information
+* Consolidating missing suspect information into an "UNKNOWN" category
+
+```{r}
+# Execute data cleaning pipeline
+cleaned_data <- raw_data %>%
+  # 1. Parse dates and convert hours to categorical time blocks
+  mutate(
+    OCCUR_DATE = mdy(OCCUR_DATE),
+    OCCUR_YEAR = year(OCCUR_DATE),
+    OCCUR_HOUR = hour(hms(OCCUR_TIME)),
+    TIME_OF_DAY = case_when(
+      OCCUR_HOUR >= 5  & OCCUR_HOUR < 12 ~ "Morning",
+      OCCUR_HOUR >= 12 & OCCUR_HOUR < 17 ~ "Afternoon",
+      OCCUR_HOUR >= 17 & OCCUR_HOUR < 21 ~ "Evening",
+      TRUE                               ~ "Night"
+    ),
+    TIME_OF_DAY = factor(TIME_OF_DAY, levels = c("Morning", "Afternoon", "Evening", "Night"))
+  ) %>%
+  # 2. Convert text columns to factors and logical types
+  mutate(
+    BORO = as.factor(BORO),
+    STATISTICAL_MURDER_FLAG = as.logical(STATISTICAL_MURDER_FLAG),
+    VIC_AGE_GROUP = as.factor(VIC_AGE_GROUP),
+    VIC_SEX = as.factor(VIC_SEX),
+    VIC_RACE = as.factor(VIC_RACE)
+  ) %>%
+  # 3. Filter out identified age group anomalies and missing geographic coordinates
+  filter(!VIC_AGE_GROUP %in% c("1022", "UNKNOWN")) %>%
+  filter(!is.na(Latitude) & !is.na(Longitude)) %>%
+  mutate(VIC_AGE_GROUP = fct_drop(VIC_AGE_GROUP)) %>%
+  # 4. Standardize missing perpetrator data into uniform factor levels
+  mutate(
+    PERP_AGE_GROUP = case_when(
+      is.na(PERP_AGE_GROUP) | PERP_AGE_GROUP %in% c("(null)", "UNKNOWN", "1020", "1028", "940") ~ "UNKNOWN",
+      TRUE ~ PERP_AGE_GROUP
+    ),
+    PERP_AGE_GROUP = as.factor(PERP_AGE_GROUP),
+    PERP_RACE = case_when(
+      is.na(PERP_RACE) | PERP_RACE %in% c("(null)", "UNKNOWN") ~ "UNKNOWN",
+      TRUE ~ PERP_RACE
+    ),
+    PERP_RACE = as.factor(PERP_RACE)
+  ) %>%
+  # 5. Retain spatial coordinates and target descriptive variables
+  select(OCCUR_DATE, OCCUR_YEAR, OCCUR_HOUR, TIME_OF_DAY, BORO, 
+         Latitude, Longitude, STATISTICAL_MURDER_FLAG, 
+         VIC_AGE_GROUP, VIC_SEX, VIC_RACE, PERP_AGE_GROUP, PERP_RACE)
+```
+
+The final summary of the processed dataset is displayed below to verify that all variable conversions and cleaning have been correctly applied.
+
+```{r}
+summary(cleaned_data)
+```
+
+The summary confirms that the data was successfully cleaned and prepared for analysis.
+
+# Visualizations
+
+## Visualization 1: Geographic Distribution of Incidents
+This map shows where shooting incidents occurred across New York City's five boroughs. Fatal incidents are highlighted separately from non-fatal incidents.
+```{r}
+# Compute geographic centroids for text labels
+borough_centroids <- cleaned_data %>%
+  group_by(BORO) %>%
+  summarise(
+    Longitude = median(Longitude, na.rm = TRUE),
+    Latitude = median(Latitude, na.rm = TRUE),
+    .groups = 'drop'
+  )
+
+ggplot(cleaned_data, aes(x = Longitude, y = Latitude)) +
+  # Render the data points
+  geom_point(aes(color = STATISTICAL_MURDER_FLAG), alpha = 0.2, size = 0.4) +
+  # Overlay clear text boxes for each administrative district
+  geom_label(data = borough_centroids, aes(label = BORO), 
+             color = "black", fontface = "bold", alpha = 0.85, size = 3) +
+  scale_color_manual(values = c("#475569", "#dc2626"), labels = c("Non-Fatal", "Fatal (Murder)")) +
+  theme_minimal(base_size = 11) +
+  labs(
+    title = "Geographic Distribution of Incidents",
+    x = "Longitude",
+    y = "Latitude",
+    color = "Incident Outcome"
+  ) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.major = element_blank(), 
+    panel.grid.minor = element_blank()  
+  ) +
+  # Override legend settings to display larger
+  guides(color = guide_legend(override.aes = list(size = 4, alpha = 1))) +
+  coord_fixed(ratio = 1.3)
+```
+Key Findings:
+
+* Shooting incidents are concentrated in parts of Brooklyn and the Bronx.
+* Fatal incidents occur throughout the city rather than being concentrated in a single area.
+* Areas with more shootings generally also have more fatal incidents.
+
+## Visualization 2: Trends Over Time
+This chart shows how shooting incidents changed between 2006 and 2024, grouped by time of day.
+
+```{r}
+# Group data by year and time block
+annual_time_trends <- cleaned_data %>%
+  group_by(OCCUR_YEAR, TIME_OF_DAY) %>%
+  summarise(Incident_Count = n(), .groups = 'drop')
+
+# Create Variable for Labels
+line_labels <- annual_time_trends %>%
+  group_by(TIME_OF_DAY) %>%
+  filter(OCCUR_YEAR == max(OCCUR_YEAR)) %>%
+  mutate(Label_With_Hours = case_when(
+    TIME_OF_DAY == "Morning"   ~ "Morning (5AM - 12PM)",
+    TIME_OF_DAY == "Afternoon" ~ "Afternoon (12PM - 5PM)",
+    TIME_OF_DAY == "Evening"   ~ "Evening (5PM - 9PM)",
+    TIME_OF_DAY == "Night"     ~ "Night (9PM - 5AM)"
+  ))
+
+ggplot(annual_time_trends, aes(x = OCCUR_YEAR, y = Incident_Count, color = TIME_OF_DAY, group = TIME_OF_DAY)) +
+  geom_line(size = 1.0, show.legend = FALSE) +
+  geom_point(size = 1.5, show.legend = FALSE) +
+  # Create inline labels slightly horizontally offset from the 2024 data points
+  geom_text(data = line_labels, aes(label = Label_With_Hours), 
+            hjust = -0.1, vjust = 0.5, fontface = "bold", size = 3.5, show.legend = FALSE) +
+  scale_color_brewer(palette = "Set1") +
+  scale_x_continuous(breaks = seq(2006, 2024, by = 2), limits = c(2006, 2028.5)) +
+  coord_cartesian(clip = "off") +
+  theme_minimal(base_size = 11) +
+  labs(
+    title = "Annual Incident Trends by Time of Day",
+    subtitle = "Historical Incident Volumes (2006 - 2024)",
+    x = "Calendar Year",
+    y = "Annual Incidents"
+  ) +
+  theme(
+    legend.position = "none",         
+    panel.grid.major = element_blank(), 
+    panel.grid.minor = element_blank()  
+  )
+```
+
+Key Findings:
+
+* Evening and nighttime consistently account for the highest number of shootings.
+* Shooting incidents declined steadily between 2011 and 2019.
+* Incidents increased sharply in 2020 before declining again in subsequent years.
+
+## Visualization 3: Victim and Suspect Race Comparison
+
+This chart compares the race of victims and identified suspects. Cases with unknown suspect information were excluded from this analysis.
+
+```{r}
+# Compute proportion matrix with both UNKNOWN categories dropped
+race_correlation <- cleaned_data %>%
+  filter(PERP_RACE != "UNKNOWN" & VIC_RACE != "UNKNOWN") %>%
+  group_by(PERP_RACE, VIC_RACE) %>%
+  summarise(Count = n(), .groups = 'drop') %>%
+  group_by(PERP_RACE) %>%
+  mutate(Proportion = Count / sum(Count))
+
+ggplot(race_correlation, aes(x = VIC_RACE, y = PERP_RACE, fill = Proportion)) +
+  geom_tile(color = "white") +
+  # Render a structured composite text block displaying both proportions and absolute sample sizes
+  geom_text(aes(label = paste0(round(Proportion, 2), "\n(n = ", Count, ")")), 
+            color = "black", size = 2.8, fontface = "plain") +
+  scale_fill_gradient(low = "#f8fafc", high = "#3b82f6") +
+  theme_minimal(base_size = 10) +
+  labs(
+    title = "Racial Demographics Correlation Matrix",
+    subtitle = "Proportional Distribution and Sample Sizes (n) of Victim Race per Known Perpetrator Race Cohort (Excludes Unknowns)",
+    x = "Victim Race Group",
+    y = "Perpetrator Race Group",
+    fill = "Proportion"
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid.major = element_blank()
+  )
+```
+Key Findings
+
+* Victims and suspects are often recorded within the same racial group.
+* The strongest pattern appears among incidents involving Black victims and Black suspects.
+* Similar patterns are visible in other groups, although some categories contain relatively few cases.
+
+# Statistical Model
+A logistic regression model was used to identify factors associated with whether a shooting resulted in a death.
+
+Suspect race was excluded from the model because a large proportion of records were missing this information and its high correlation with victim's race. Including it could produce misleading results.
+
+The model is defined mathematically as:
+$$\log\left(\frac{\pi}{1-\pi}\right) = \beta_0 + \beta_1(\text{BORO}) + \beta_2(\text{TIME_OF_DAY}) + \beta_3(\text{VIC_AGE_GROUP}) + \beta_4(\text{VIC_SEX}) + \beta_5(\text{VIC_RACE})$$
+```{r}
+# Relevel factors to establish reference categories
+cleaned_data <- cleaned_data %>%
+  mutate(
+    BORO = relevel(factor(BORO), ref = "BRONX"),
+    VIC_RACE = relevel(factor(VIC_RACE), ref = "WHITE"),
+    TIME_OF_DAY = relevel(factor(TIME_OF_DAY), ref = "Morning")
+  )
+
+# Fit Generalized Linear Model (GLM)
+lethality_model <- glm(
+  STATISTICAL_MURDER_FLAG ~ BORO + TIME_OF_DAY + VIC_AGE_GROUP + VIC_SEX + VIC_RACE, 
+  data = cleaned_data, 
+  family = binomial(link = "logit")
+)
+
+# Convert coefficients to Odds Ratios (OR) and extract confidence intervals
+model_summary_table <- tidy(lethality_model, exponentiate = TRUE, conf.int = TRUE)
+
+# Print formatted model summary results
+model_summary_table %>%
+  select(term, estimate, std.error, statistic, p.value, conf.low, conf.high) %>%
+  mutate(across(where(is.numeric), ~ round(., 4)))
+```
+
+## Interpretation of Model Outputs
+
+### 1. Geographic Boroughs (Reference Category: BRONX)
+* Manhattan: Is the only borough showing a statistically significant difference from the Bronx ($p = 0.0244$). Incidents in Manhattan have an Odds Ratio ($OR$) of $0.8943$, meaning a shooting in Manhattan has 10.6% lower odds of being fatal compared to a shooting in the Bronx.
+
+* Brooklyn, Queens, and Staten Island: Are not statistically distinguishable from the Bronx baseline, as their $p$-values are well above $0.05$.
+
+### 2. Time of Day (Reference Category: Morning)
+Afternoon, Evening, and Night: All three blocks are highly statistically significant ($p < 0.001$) and exhibit $OR < 1$:
+
+* Afternoon: $OR = 0.7692$ (23.1% lower odds of lethality than morning)
+* Evening: $OR = 0.8042$ (19.6% lower odds than morning)
+* Night: $OR = 0.7423$ (25.8% lower odds than morning)
+Insight: Morning incidents had the highest proportion of fatal outcomes.
+
+### 3. Victim Age Group (Reference Category: <18)
+Age Groups: Every single age cohort is highly statistically significant ($p \approx 0.0000$), showing that fatality rates increased with victim age.
+
+* 18–24: $OR = 1.3006$ (30.1% higher odds of death than a minor under 18)
+* 25–44: $OR = 1.8079$ (80.8% higher odds)
+* 45–64: $OR = 2.0853$ (108.5% higher odds)
+* 65+: $OR = 2.6115$ (161.2% higher odds)
+
+### 4. Victim Race (Reference Category: WHITE)
+* Black: Is highly significant ($OR = 0.7475, p = 0.0009$). Shooting incidents with Black victims have 25.3% lower odds of resulting in a fatal outcome compared to White victims.
+
+* Black Hispanic: Is highly significant ($OR = 0.6453, p < 0.0001$). Incidents have 35.5% lower odds of being fatal compared to White victims.
+
+* White Hispanic: Is marginally significant ($OR = 0.8396, p = 0.0619$).
+
+* Asian / Pacific Islander: Is not statistically distinguishable from White victims ($OR = 0.9804, p = 0.8850$).
+
+* American Indian / Alaskan Native Note: This single level still displays an $OR = 0.0000$ and a massive standard error. This occurs because there are exactly 13 total cases for this demographic in the whole dataset, and all 13 happened to be non-fatal ($0$ successes). It is a localized sample size anomaly and should be explicitly noted as having insufficient data to estimate a true effect.
+
+# Limitations
+
+The metrics provided in this report are subject to data collection constraints inherent to administrative law enforcement records:
+
+* Surveillance and Enforcement Disparities: Incident density on the coordinate map may reflect differences in police resource allocation and tracking infrastructure across neighborhoods. Areas with higher concentrations of patrol units or automated gunshot detection hardware are likely to log incidents more systematically, which may skew the geographic distribution.
+
+* Missing Perpetrator Records: Because perpetrator information is dependent on case progression or an arrest, the large volume of missing suspect data is non-random. Restricting descriptive profiles to known suspects introduces a selection bias toward cleared cases.
+
+# Conclusion
+
+This analysis provides an overview of NYPD shooting incidents between 2006 and 2024. The results show clear geographic and time-based patterns, including higher incident volumes during evening and nighttime hours and a noticeable increase in shootings during 2020.
+
+The analysis also found that factors such as victim age, time of day, and location are associated with the likelihood of a fatal outcome. While the findings offer useful insights, they should be interpreted with consideration for the limitations of the underlying data.
